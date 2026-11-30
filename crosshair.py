@@ -215,9 +215,12 @@ class CrosshairApp(Gtk.Application):
                 mon = Gdk.Display.get_default().get_monitors().get_item(0)
                 if mon:
                     geo = mon.get_geometry()
-                    cx = geo.x + (geo.width - OVERLAY_BOX_PX) // 2
-                    cy = geo.y + (geo.height - OVERLAY_BOX_PX) // 2
-                    libx11.XMoveResizeWindow(dpy, ctypes.c_ulong(xid), cx, cy, OVERLAY_BOX_PX, OVERLAY_BOX_PX)
+                    scale = mon.get_scale() if hasattr(mon, "get_scale") else mon.get_scale_factor()
+                    win_w = round(OVERLAY_BOX_PX * scale)
+                    win_h = round(OVERLAY_BOX_PX * scale)
+                    cx = round(geo.x * scale) + (round(geo.width * scale) - win_w) // 2
+                    cy = round(geo.y * scale) + (round(geo.height * scale) - win_h) // 2
+                    libx11.XMoveResizeWindow(dpy, ctypes.c_ulong(xid), cx, cy, win_w, win_h)
             libx11.XRaiseWindow(dpy, ctypes.c_ulong(xid))
             libx11.XFlush(dpy)
         finally:
@@ -229,7 +232,7 @@ class CrosshairApp(Gtk.Application):
 
     def _on_overlay_map(self, win: Gtk.Window):
         self._make_click_through(win)
-        self._x11_setup(win, raise_only=True)
+        self._x11_setup(win, raise_only=False)
 
     def _make_click_through(self, win: Gtk.Window):
         surface = win.get_surface()
