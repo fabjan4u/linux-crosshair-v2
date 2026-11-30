@@ -3,17 +3,28 @@
 
 import argparse
 import copy
+import ctypes
 import json
 import math
+import os
 import signal
 import sys
 from pathlib import Path
 import cairo
 import gi
 
+if os.environ.get("DISPLAY"):
+    os.environ.setdefault("GDK_BACKEND", "x11")
+
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
+
+try:
+    gi.require_version("GdkX11", "4.0")
+    from gi.repository import GdkX11
+except (ValueError, ImportError):
+    GdkX11 = None
 
 try:
     gi.require_version("GLibUnix", "2.0")
@@ -126,6 +137,7 @@ class CrosshairApp(Gtk.Application):
         self.overlay.add_css_class("overlay")
         self.overlay.set_decorated(False)
         self.overlay.set_can_focus(False)
+        self.overlay.set_default_size(OVERLAY_BOX_PX, OVERLAY_BOX_PX)
 
         self.area = Gtk.DrawingArea()
         self.area.set_content_width(OVERLAY_BOX_PX)
@@ -135,9 +147,10 @@ class CrosshairApp(Gtk.Application):
         self.area.set_draw_func(self._draw)
 
         self.overlay.set_child(self.area)
-        self.overlay.connect("realize", self._make_click_through)
-        self.overlay.connect("map", self._make_click_through)
-        self.overlay.fullscreen()
+        self.overlay.connect("realize", self._on_overlay_realize)
+        self.overlay.connect("map", self._on_overlay_map)
+        if not self._is_x11():
+            self.overlay.fullscreen()
         self.overlay.present()
 
         if not self.no_gui:
@@ -151,6 +164,72 @@ class CrosshairApp(Gtk.Application):
             GLib.source_remove(self._save_timer)
             self._flush_save()
         Gtk.Application.do_shutdown(self)
+
+    def _is_x11(self) -> bool:
+        return GdkX11 is not None and isinstance(Gdk.Display.get_default(), GdkX11.X11Display)
+
+    def _x11_setup(self, win: Gtk.Window, raise_only: bool = False):
+        if not self._is_x11():
+            return
+        surface = win.get_surface()
+        if not surface or not hasattr(surface, "get_xid"):
+            return
+        xid = surface.get_xid()
+        libx11 = ctypes.CDLL("libX11.so.6")
+        libx11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        libx11.XOpenDisplay.restype = ctypes.c_void_p
+        libx11.XChangeWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        libx11.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        libx11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        libx11.XFlush.argtypes = [ctypes.c_void_p]
+        libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        dpy = libx11.XOpenDisplay(None)
+        if not dpy:
+            return
+        try:
+            if not raise_only:
+                class XSetWindowAttributes(ctypes.Structure):
+                    _fields_ = [
+                        ("background_pixmap", ctypes.c_ulong),
+                        ("background_pixel", ctypes.c_ulong),
+                        ("border_pixmap", ctypes.c_ulong),
+                        ("border_pixel", ctypes.c_ulong),
+                        ("bit_gravity", ctypes.c_int),
+                        ("win_gravity", ctypes.c_int),
+                        ("backing_store", ctypes.c_int),
+                        ("backing_planes", ctypes.c_ulong),
+                        ("backing_pixel", ctypes.c_ulong),
+                        ("save_under", ctypes.c_int),
+                        ("event_mask", ctypes.c_long),
+                        ("do_not_propagate_mask", ctypes.c_long),
+                        ("override_redirect", ctypes.c_int),
+                        ("colormap", ctypes.c_ulong),
+                        ("cursor", ctypes.c_ulong),
+                    ]
+
+                attrs = XSetWindowAttributes()
+                attrs.override_redirect = 1
+                libx11.XChangeWindowAttributes(
+                    dpy, ctypes.c_ulong(xid), ctypes.c_ulong(1 << 9), ctypes.byref(attrs)
+                )
+                mon = Gdk.Display.get_default().get_monitors().get_item(0)
+                if mon:
+                    geo = mon.get_geometry()
+                    cx = geo.x + (geo.width - OVERLAY_BOX_PX) // 2
+                    cy = geo.y + (geo.height - OVERLAY_BOX_PX) // 2
+                    libx11.XMoveResizeWindow(dpy, ctypes.c_ulong(xid), cx, cy, OVERLAY_BOX_PX, OVERLAY_BOX_PX)
+            libx11.XRaiseWindow(dpy, ctypes.c_ulong(xid))
+            libx11.XFlush(dpy)
+        finally:
+            libx11.XCloseDisplay(dpy)
+
+    def _on_overlay_realize(self, win: Gtk.Window):
+        self._x11_setup(win, raise_only=False)
+        self._make_click_through(win)
+
+    def _on_overlay_map(self, win: Gtk.Window):
+        self._make_click_through(win)
+        self._x11_setup(win, raise_only=True)
 
     def _make_click_through(self, win: Gtk.Window):
         surface = win.get_surface()
